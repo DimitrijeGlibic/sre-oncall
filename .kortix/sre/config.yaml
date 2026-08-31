@@ -1,0 +1,210 @@
+# SRE configuration — read by the `sre` agent on every run.
+#
+# Everything the sweep needs to know that is NOT the runbook itself:
+# where incidents land, which monitoring sources are live, and what
+# counts as trouble. The runbook lives in
+# .kortix/opencode/skills/sre-triage/ — edit that for *how* a sweep runs,
+# edit this file for *what* it watches and *where* it writes.
+#
+# Land changes through a change request: the agent reads this from its
+# branch, and only main is durable.
+
+version: 1
+
+# ─── Where incidents land and where fixes are proposed ───────────────
+# Add one entry per service you watch. Remediation only ever patches the
+# repo in the matching target — if the failing code lives somewhere else,
+# either add it as a target or set `remediation.enabled: false` and let
+# the sweep file diagnosis-only issues.
+targets:
+  - name: primary
+    # GitHub `owner/repo` for both issues and PRs.
+    repo: ""                      # e.g. "acme/api"  <-- REQUIRED, set this
+    default_branch: main
+    issue_labels: [sre, auto-triaged]
+    # Optional. Leave empty to work purely through the GitHub connector
+    # (recommended — no git credentials needed in the sandbox).
+    clone_url: ""                 # e.g. "https://github.com/acme/api.git"
+
+# ─── Sweep budget ────────────────────────────────────────────────────
+schedule:
+  # Fallback when the trigger can't tell us the previous slot (first run).
+  default_lookback: 24h
+  max_new_incidents_per_run: 5    # rank the rest, report that you skipped
+  max_fix_attempts_per_run: 2
+  # Corroboration window for webhook-triggered runs.
+  webhook_lookback: 60m
+
+# ─── Monitoring sources ──────────────────────────────────────────────
+# FRESH IMPORT? Two things before the first sweep will do anything:
+#   1. set targets[].repo above (the GitHub owner/repo for issues + PRs);
+#   2. set `enabled: true` on the sources you have CONNECTED
+#      (`kortix connectors connect <slug>`).
+# With nothing enabled, the sweep asks you what to watch and exits — it
+# never guesses a repo or a stack.
+# Every block here has a verified recipe in
+# .kortix/opencode/skills/sre-triage/references/sources.md.
+#
+# Switching sources is a two-line change: set the one you want to
+# `enabled: true`, set the others to false. `enabled: false` OR a
+# connector that was never authorized (`needs_auth`) = skipped with a
+# one-line note in the run report. You can run several at once — signals
+# from different sources that share a fingerprint collapse into one
+# incident.
+#
+# To add a source that isn't listed: `kortix connectors add <slug>
+# --provider composio --app <app> --apply`, `kortix connectors connect
+# <slug>`, add a block here, add the slug to `agents.sre.connectors` in
+# kortix.yaml, then follow the generic-recipe path in sources.md.
+sources:
+
+  sentry:
+    # Connector is declared in kortix.yaml — flip to true after
+    # `kortix connectors connect sentry`.
+    enabled: false
+    org: ""                       # empty = discover via list_organizations
+    projects: []                  # empty = all projects in the org
+    environments: [production]
+    query: "is:unresolved level:error"
+    stats_period: 24h
+    min_events: 5                 # ignore one-off errors below this
+    # Also pull latency/throughput via retrieve_organization_stats_v2.
+    metrics:
+      - field: "count()"
+        category: error
+        group_by: [project]
+        interval: 1h
+
+  better_stack:
+    enabled: false
+    include_resolved: false
+    # Uptime monitors to watch. Empty = all.
+    monitor_ids: []
+    # Also sweep heartbeats (cron/job liveness) — a missed heartbeat is an
+    # incident even when every monitor is green.
+    include_heartbeats: true
+    # Write back: open an incident upstream for SEV1/SEV2. Off by default.
+    create_incidents: false
+    # COVERAGE: Better Stack gives availability, latency, heartbeats and
+    # incidents. It has no log or metric query action, so error-group and
+    # throughput detail must come from Sentry / Datadog / New Relic, or
+    # from an alert webhook payload. Enable one of those below when you
+    # want error-level triage, not just "is it up and is it fast".
+
+  datadog:
+    # Flip to true after `kortix connectors connect datadog`.
+    enabled: false
+    env: "env:production"
+    log_query: "status:error"          # used by search_logs / aggregate_logs
+    log_index: ""                      # empty = default index
+    monitors:
+      group_states: alert              # alert | warn | no_data | ok
+      tags: ["env:production"]
+    # Throughput + latency. `query` is a Datadog metric query;
+    # from/to are epoch seconds, filled in from the run window.
+    metrics:
+      - query: "sum:trace.http.request.hits{env:production}"
+        name: request_rate
+      - query: "avg:trace.http.request.duration.p95{env:production}"
+        name: latency_p95
+      - query: "avg:trace.http.request.duration.p99{env:production}"
+        name: latency_p99
+    # Alert when a metric moves more than this vs the previous window.
+    drift_threshold_pct: 50
+
+  new_relic:
+    # Flip to true after `kortix connectors connect new_relic`.
+    enabled: false
+    account_id: ""                # required for NRQL; discover and cache it
+    app_name: ""                  # empty = all entities
+    nrql:
+      error_rate: "SELECT count(*) FROM TransactionError FACET error.class SINCE 24 hours AGO"
+      latency: "SELECT percentile(duration, 95), percentile(duration, 99) FROM Transaction TIMESERIES SINCE 24 hours AGO"
+      throughput: "SELECT count(*) FROM Transaction TIMESERIES 1 hour SINCE 24 hours AGO"
+
+  bugsnag:
+    # Error groups, events, trends, releases — the closest Sentry
+    # equivalent. Flip to true after `kortix connectors connect bugsnag`.
+    enabled: false
+    organization_id: ""
+    projects: []                  # empty = all projects in the org
+    release_stage: production
+    sort: "-last_seen"            # or "-events" for loudest first
+    min_events: 5
+
+  rollbar:
+    # Occurrence METRICS and time-to-resolve. There is no error-group
+    # listing action — pair it with Sentry/Bugsnag if you need stack
+    # traces. start_time/end_time are epoch seconds.
+    enabled: false
+    project_ids: []               # empty = all projects
+    group_by: [item]              # item | environment | level | framework
+    levels: [error, critical]
+
+  elasticsearch:
+    # Log search over indices you already ship to ES/OpenSearch.
+    enabled: false
+    index: "logs-*"               # index pattern to sweep
+    time_filter: "now-24h"        # ES range syntax
+    size: 50
+    query: '{"query":{"match":{"level":"error"}}}'
+
+  pagerduty:
+    # Corroborating source + optional escalation. Paging a human is never
+    # automatic unless you set create_incidents: true.
+    enabled: false
+    create_incidents: false
+
+# ─── Triage policy ───────────────────────────────────────────────────
+triage:
+  labels:
+    base: [sre, auto-triaged]
+    severity: {sev1: sev1, sev2: sev2, sev3: sev3, sev4: sev4}
+    kind: {error: "kind/error", latency: "kind/latency", throughput: "kind/throughput", availability: "kind/availability"}
+    fix_opened: fix-opened
+    needs_human: needs-human
+    regressed: regressed
+  # Thresholds for auto-severity. First match wins; always sanity-check
+  # against the actual blast radius before filing.
+  severity:
+    sev1:
+      error_rate_pct_over: 10
+      availability_below_pct: 95
+    sev2:
+      error_rate_pct_over: 1
+      latency_budget_breach_pct: 100
+    sev3:
+      error_rate_pct_over: 0.1
+  dedupe:
+    # Reopen / comment on a closed-but-firing incident within this window.
+    window_days: 7
+  # Signals to skip, with a reason. Prefer this over mutating monitoring
+  # config: never mute a monitor just because it is noisy.
+  ignore: []
+  #   - fingerprint: "sentry:0f3a9c1b2e4d"
+  #     reason: "Known upstream SDK bug, tracked by vendor, no user impact."
+
+# ─── Remediation ─────────────────────────────────────────────────────
+remediation:
+  enabled: true
+  branch_prefix: "sre/"
+  draft_pr: true                  # a human reviews before this is mergeable
+  require_tests: true
+  # Never patch these without an explicit `needs-human` decision.
+  forbidden_paths:
+    - ".github/workflows/"
+    - "terraform/"
+    - "infra/"
+    - "migrations/"
+  # Empty = any path is fair game (subject to forbidden_paths).
+  allowed_paths: []
+
+# ─── Reporting ───────────────────────────────────────────────────────
+notify:
+  # Slack channel for the run summary. Empty = no Slack notification; the
+  # GitHub issues are the report.
+  slack_channel: ""
+  comment_on_new_issue: true
+  # Post "nothing new" runs? Keep false — silence is the correct output
+  # for a quiet window.
+  report_empty_runs: false

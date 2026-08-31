@@ -1,0 +1,201 @@
+# yaml-language-server: $schema=https://kortix.com/schema/kortix.v2.schema.json
+#
+# Kortix project manifest — SRE On-Call.
+#
+# `kortix_version` pins the schema. v2 is YAML-only with one `agents:` map
+# per project, GOVERNANCE ONLY (connectors/secrets/kortix_cli/skills/
+# workspace/enabled). OpenCode BEHAVIOR (description, model, mode,
+# permission, the prompt itself) lives in each agent's native
+# `.kortix/opencode/agents/<name>.md`. The agent's NAME is the join between
+# this map's keys and that `.md` file's name.
+kortix_version: 2
+
+# A dedicated SRE project: an untargeted session boots the SRE, not a
+# general worker.
+default_agent: sre
+
+project:
+  name: "SRE On-Call"
+  description: >-
+    Automated site reliability engineer: sweeps monitoring connectors on a
+    schedule and on inbound alerts, files deduplicated incidents as GitHub
+    issues, and opens draft pull requests for the fixes it can justify.
+
+# Env vars the runtime needs. Values live in the Kortix Secrets Manager —
+# never inline. `required` is advisory (surfaced in the dashboard); the
+# session bootstrap does not block on it.
+env:
+  required: []
+  optional:
+    # HMAC secret for the sre-alert-webhook trigger. Until it is set the
+    # endpoint returns 409. Generate one with `openssl rand -hex 32`.
+    - SRE_ALERT_WEBHOOK_SECRET
+
+# OpenCode runtime config dir. The agent daemon launches opencode with
+# OPENCODE_CONFIG_DIR pointed here, so agents/skills/tools live below.
+opencode:
+  config_dir: .kortix/opencode
+
+# ─── Agents ──────────────────────────────────────────────────────────────
+# Deny-by-default: an omitted grant resolves to "none".
+agents:
+  sre:
+    # The on-call loop. Read-only on the project: it may open a change
+    # request but never merge one.
+    connectors:
+      - sentry
+      - better_stack
+      - datadog
+      - new_relic
+      - bugsnag
+      - rollbar
+      - elasticsearch
+      - pagerduty
+      - github
+    secrets:
+      - SRE_ALERT_WEBHOOK_SECRET
+    skills:
+      - sre-triage
+      - kortix-cli
+      - kortix-connectors
+      - kortix-memory
+      - kortix-slack
+    kortix_cli:
+      - project.read
+      - project.cr.open
+      - project.session.read
+      - project.trigger.read
+      - project.connector.read
+
+  kortix:
+    # General worker kept for setup and maintenance — connecting a
+    # monitoring tool, editing the config, tuning the runbook.
+    connectors: all
+    secrets: all
+    kortix_cli: all
+    skills: all
+
+# ─── Triggers ────────────────────────────────────────────────────────────
+# Each entry spawns a fresh session that runs `prompt` as its first
+# message. Slugs are lowercase URL-safe and unique per project.
+triggers:
+  # Twice-daily sweeps. The window comes from
+  # `cron.last_scheduled_for` → `cron.scheduled_for`; the first fire falls
+  # back to `schedule.default_lookback` in .kortix/sre/config.yaml.
+  # Change `timezone` to a real IANA zone if these should track your
+  # working day (UTC is deliberate: no DST drift).
+  - slug: sre-sweep-morning
+    name: SRE sweep (morning)
+    type: cron
+    agent: sre
+    enabled: true
+    cron: "0 30 7 * * *"
+    timezone: UTC
+    session_mode: fresh
+    prompt: |-
+      Run the scheduled reliability sweep. Window: {{ cron.last_scheduled_for }} → {{ cron.scheduled_for }} ({{ cron.timezone }}). If {{ cron.last_scheduled_for }} is empty, use the last 24 hours.
+
+      Load the `sre-triage` skill and read `.kortix/sre/config.yaml`.
+      Collect error, latency, throughput and availability signals from
+      every enabled AND authorized monitoring connector; skip any that
+      report needs_auth and note it once. Dedupe each signal against open
+      GitHub issues carrying the `sre` label, using its fingerprint. File
+      one GitHub issue per new incident (cap:
+      schedule.max_new_incidents_per_run) with real evidence — counts,
+      window, source deep link, redacted sample. Then attempt a fix and
+      open a DRAFT PR for the incidents you genuinely understand, capped
+      by schedule.max_fix_attempts_per_run. Never merge, never approve,
+      never force-push, never close an issue you did not open, never mute
+      a monitor. Notify on Slack if notify.slack_channel is set. End the
+      run silently if nothing is new and nothing regressed.
+
+  - slug: sre-sweep-evening
+    name: SRE sweep (evening)
+    type: cron
+    agent: sre
+    enabled: true
+    cron: "0 30 19 * * *"
+    timezone: UTC
+    session_mode: fresh
+    prompt: |-
+      Run the scheduled reliability sweep. Window: {{ cron.last_scheduled_for }} → {{ cron.scheduled_for }} ({{ cron.timezone }}). If {{ cron.last_scheduled_for }} is empty, use the last 24 hours.
+
+      Load the `sre-triage` skill and read `.kortix/sre/config.yaml`.
+      Collect error, latency, throughput and availability signals from
+      every enabled AND authorized monitoring connector; skip any that
+      report needs_auth and note it once. Dedupe each signal against open
+      GitHub issues carrying the `sre` label, using its fingerprint. File
+      one GitHub issue per new incident (cap:
+      schedule.max_new_incidents_per_run) with real evidence — counts,
+      window, source deep link, redacted sample. Then attempt a fix and
+      open a DRAFT PR for the incidents you genuinely understand, capped
+      by schedule.max_fix_attempts_per_run. Never merge, never approve,
+      never force-push, never close an issue you did not open, never mute
+      a monitor. Notify on Slack if notify.slack_channel is set. End the
+      run silently if nothing is new and nothing regressed.
+
+  # Push-based alerts from any monitor. Signed POST to
+  #   /v1/webhooks/projects/<project_id>/sre-alert-webhook
+  # Header: X-Kortix-Signature: sha256=<hmac-sha256 of the raw body>
+  # GitHub's X-Hub-Signature-256 is accepted unchanged. Get <project_id>
+  # from `kortix projects info` on THIS project after import.
+  - slug: sre-alert-webhook
+    name: SRE alert webhook
+    type: webhook
+    agent: sre
+    enabled: true
+    secret_env: SRE_ALERT_WEBHOOK_SECRET
+    session_mode: fresh
+    prompt: |-
+      An external monitor alerted at {{ fired_at }} (user-agent: {{ headers.user_agent }}).
+
+      Payload:
+      {{ body }}
+
+      Load the `sre-triage` skill and read `.kortix/sre/config.yaml`
+      for the target repo and thresholds. Treat this alert as a tip, not
+      as the whole story: triage it first, then sweep the last
+      schedule.webhook_lookback across your authorized monitoring
+      connectors for corroborating or related signals. Then follow the
+      same rules as the scheduled sweep — dedupe by fingerprint against
+      open `sre` issues, file one issue per new incident with real
+      evidence, attempt a fix and open a DRAFT PR only where you are
+      confident. Never merge, never approve, never force-push, never
+      close an issue you did not open, never mute a monitor. Notify on
+      Slack if notify.slack_channel is set. If the alert is a duplicate
+      of an open incident and nothing materially changed, update that
+      issue's numbers only if they moved, then end silently.
+
+# ─── Connectors ──────────────────────────────────────────────────────────
+# Declared here, authorized per project (credentials never live in the
+# repo). After import, run `kortix connectors connect <slug>` for each one
+# you actually use, then set `sources.<slug>.enabled: true` in
+# .kortix/sre/config.yaml. All slugs below were verified to resolve.
+connectors:
+  - slug: sentry
+    provider: composio
+    app: sentry
+  - slug: better_stack
+    provider: composio
+    app: better_stack
+  - slug: datadog
+    provider: composio
+    app: datadog
+  - slug: new_relic
+    provider: composio
+    app: new_relic
+  - slug: bugsnag
+    provider: composio
+    app: bugsnag
+  - slug: rollbar
+    provider: composio
+    app: rollbar
+  - slug: elasticsearch
+    provider: composio
+    app: elasticsearch
+  - slug: pagerduty
+    provider: composio
+    app: pagerduty
+  - slug: github
+    provider: composio
+    app: github
